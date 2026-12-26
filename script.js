@@ -38,13 +38,14 @@
       .replace(/&amp;/gi, '&');
   }
 
-  // URL 安全校验：仅允许 http:、https: 与安全的栅格 data:image/ 协议
-  function sanitizeUrl(rawUrl) {
+  // URL 安全校验：默认仅允许 http: 与 https:；显式开启 allowDataImage 时允许安全的栅格 data:image/ 协议
+  function sanitizeUrl(rawUrl, options) {
     if (typeof rawUrl !== 'string') return '';
+    const allowDataImage = !!(options && options.allowDataImage);
     const cleaned = rawUrl.trim().replace(/[\u0000-\u001F\u007F]+/g, '');
     if (!cleaned) return '';
 
-    if (/^data:image\/(?:png|jpe?g|gif|webp|bmp|avif|ico)(?:;charset=[a-z0-9-]+)?(?:;base64)?,/i.test(cleaned)) {
+    if (allowDataImage && /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif|ico)(?:;charset=[a-z0-9-]+)?(?:;base64)?,/i.test(cleaned)) {
       return cleaned;
     }
 
@@ -116,27 +117,32 @@
       return placeholder;
     });
 
-    // 处理 :::info 标记的信息卡片（对标题与内容均编码，避免属性注入）
-    markdownText = markdownText.replace(/:::info[ \t]*(.*?)\n([\s\S]*?):::/g, (match, title, content) => {
-      return `<div class="info-card-placeholder" data-title="${encodeURIComponent(title.trim())}" data-content="${encodeURIComponent(content.trim())}"></div>`;
+    const restoreCodeBlocks = (text) => text.replace(/__CODE_BLOCK_(\d+)__/g, (token, index) => {
+      const idx = Number(index);
+      return idx >= 0 && idx < codeBlocks.length ? codeBlocks[idx] : token;
+    });
+
+    // 处理 :::info 标记的信息卡片（先恢复内部代码块再编码，避免属性注入与破坏占位符）
+    markdownText = markdownText.replace(/:::info[ \t]*(.*?)[ \t]*\r?\n([\s\S]*?):::/g, (match, title, content) => {
+      const restoredTitle = restoreCodeBlocks(title.trim());
+      const restoredContent = restoreCodeBlocks(content.trim());
+      return `<div class="info-card-placeholder" data-title="${encodeURIComponent(restoredTitle)}" data-content="${encodeURIComponent(restoredContent)}"></div>`;
     });
 
     // 处理 :::orange 标记的浅橙色卡片（无标题）
-    markdownText = markdownText.replace(/:::orange\n([\s\S]*?):::/g, (match, content) => {
-      return `<div class="orange-card-placeholder" data-content="${encodeURIComponent(content.trim())}"></div>`;
+    markdownText = markdownText.replace(/:::orange[ \t]*\r?\n([\s\S]*?):::/g, (match, content) => {
+      const restoredContent = restoreCodeBlocks(content.trim());
+      return `<div class="orange-card-placeholder" data-content="${encodeURIComponent(restoredContent)}"></div>`;
     });
 
     // 处理 :::blue 标记的浅蓝色卡片（无标题）
-    markdownText = markdownText.replace(/:::blue\n([\s\S]*?):::/g, (match, content) => {
-      return `<div class="blue-card-placeholder" data-content="${encodeURIComponent(content.trim())}"></div>`;
+    markdownText = markdownText.replace(/:::blue[ \t]*\r?\n([\s\S]*?):::/g, (match, content) => {
+      const restoredContent = restoreCodeBlocks(content.trim());
+      return `<div class="blue-card-placeholder" data-content="${encodeURIComponent(restoredContent)}"></div>`;
     });
 
-    // 恢复代码块内容（使用函数返回值避免 $& / $$ 触发特殊替换）
-    codeBlocks.forEach((codeBlock, index) => {
-      markdownText = markdownText.replace(`__CODE_BLOCK_${index}__`, () => codeBlock);
-    });
-
-    return markdownText;
+    // 恢复卡片外部剩余的代码块内容
+    return restoreCodeBlocks(markdownText);
   }
 
   // 卡片内部内容清理公共函数
@@ -229,7 +235,7 @@
       let imageMatch;
 
       while ((imageMatch = imageRegex.exec(match)) !== null) {
-        const safeUrl = sanitizeUrl(imageMatch[2]);
+        const safeUrl = sanitizeUrl(imageMatch[2], { allowDataImage: true });
         if (safeUrl) {
           images.push({
             alt: imageMatch[1] || '',
@@ -284,11 +290,55 @@
       return false;
     }
 
-    const cleanHtml = purify.sanitize(rawHtml, { USE_PROFILES: { html: true } });
+    const cleanHtml = purify.sanitize(rawHtml, {
+      USE_PROFILES: { html: true },
+      FORBID_TAGS: ['style', 'iframe', 'object', 'embed', 'form', 'input', 'textarea', 'button', 'select', 'option']
+    });
     if (previewEl) {
       previewEl.innerHTML = cleanHtml;
     }
     return true;
+  }
+
+  // 格式化列表行（保留缩进，正确替换任务列表/无序列表/有序列表前缀）
+  function formatListLine(line, type) {
+    let marker = '- ';
+    if (type === 'ol') {
+      marker = '1. ';
+    } else if (type === 'task') {
+      marker = '- [ ] ';
+    }
+    const match = line.match(/^(\s*)(?:-\s+\[[ xX]\]|[-*+]|\d+\.)\s+/);
+    if (match) {
+      return match[1] + marker + line.slice(match[0].length);
+    }
+    const indentMatch = line.match(/^(\s*)/);
+    const indent = indentMatch ? indentMatch[1] : '';
+    return indent + marker + line.slice(indent.length);
+  }
+
+  // 计算回车续行时的列表前缀（保留缩进）
+  function getListContinuation(line) {
+    const matchTask = line.match(/^(\s*)- \[( |x|X)\]\s+/);
+    const matchUl = line.match(/^(\s*)([-*+])\s+/);
+    const matchOl = line.match(/^(\s*)(\d+)\.\s+/);
+    if (!matchTask && !matchUl && !matchOl) return null;
+
+    const markerLen = (matchTask && matchTask[0].length) || (matchUl && matchUl[0].length) || (matchOl && matchOl[0].length) || 0;
+    const content = line.slice(markerLen);
+    if (content.trim().length === 0) {
+      return { exitList: true, markerLen, prefix: '' };
+    }
+    let prefix = '';
+    if (matchTask) {
+      prefix = matchTask[0].replace('[x]', '[ ]').replace('[X]', '[ ]');
+    } else if (matchUl) {
+      prefix = matchUl[0];
+    } else if (matchOl) {
+      const next = parseInt(matchOl[2], 10) + 1;
+      prefix = `${matchOl[1]}${next}. `;
+    }
+    return { exitList: false, markerLen, prefix };
   }
 
   // 应用代码高亮（尊重已声明的语言类，仅在未指定时由 highlight.js 自动检测）
@@ -560,7 +610,6 @@
       'border-radius',
       'box-shadow',
       'text-shadow',
-      'width',
       'display',
       'position',
       'white-space',
@@ -580,7 +629,7 @@
 
     // 对链接、列表项与段落避免设置会影响换行的布局属性
     if (tag === 'a' || tag === 'li' || tag === 'p') {
-      props = props.filter(p => !['width', 'display', 'position', 'white-space'].includes(p));
+      props = props.filter(p => !['display', 'position', 'white-space'].includes(p));
     }
 
     let styleStr = '';
@@ -594,7 +643,11 @@
       styleStr += `${prop}:${val};`;
     });
 
-    if (tag === 'pre') {
+    if (tag === 'table') {
+      styleStr += 'width:100%;';
+    } else if (tag === 'h1') {
+      styleStr += 'width:max-content;max-width:100%;';
+    } else if (tag === 'pre') {
       styleStr += 'position:relative;';
     }
 
@@ -764,6 +817,7 @@ else:
       let myConfetti;
       let autoSaveTimer;
       let typingTimer;
+      let hasPendingAutoSave = false;
       let isRendering = false;
       let suppressChange = false;
 
@@ -802,6 +856,8 @@ else:
       }
 
       function manualSave(cm) {
+        clearTimeout(autoSaveTimer);
+        hasPendingAutoSave = false;
         const content = cm ? cm.getValue() : getEditorValue();
         if (saveToLocalStorage('md_editor_draft', content)) {
           saveToLocalStorage('md_editor_save_time', new Date().toLocaleString());
@@ -835,27 +891,14 @@ else:
           'Enter': function (cm) {
             const pos = cm.getCursor();
             const line = cm.getLine(pos.line);
-            const matchTask = line.match(/^\s*- \[( |x|X)\]\s+/);
-            const matchUl = line.match(/^\s*([-*+])\s+/);
-            const matchOl = line.match(/^\s*(\d+)\.\s+/);
-            if (matchTask || matchUl || matchOl) {
-              const markerLen = (matchTask && matchTask[0].length) || (matchUl && matchUl[0].length) || (matchOl && matchOl[0].length) || 0;
-              const content = line.slice(markerLen);
-              if (content.trim().length === 0) {
+            const continuation = getListContinuation(line);
+            if (continuation) {
+              if (continuation.exitList) {
                 cm.replaceRange('\n', { line: pos.line, ch: line.length }, { line: pos.line, ch: line.length });
-                cm.replaceRange('', { line: pos.line, ch: 0 }, { line: pos.line, ch: markerLen });
+                cm.replaceRange('', { line: pos.line, ch: 0 }, { line: pos.line, ch: continuation.markerLen });
                 return;
               }
-              let prefix = '';
-              if (matchTask) {
-                prefix = matchTask[0].replace('[x]', '[ ]').replace('[X]', '[ ]');
-              } else if (matchUl) {
-                prefix = matchUl[0];
-              } else if (matchOl) {
-                const next = parseInt(matchOl[1], 10) + 1;
-                prefix = line.replace(/^\s*\d+\.\s+/, `${next}. `).match(/^\s*\d+\.\s+/)[0];
-              }
-              cm.replaceSelection('\n' + prefix);
+              cm.replaceSelection('\n' + continuation.prefix);
               return;
             }
             cm.replaceSelection('\n');
@@ -928,18 +971,26 @@ else:
         charCount.textContent = `字符: ${characters}`;
       }
 
+      function flushAutoSave() {
+        if (!hasPendingAutoSave) return;
+        clearTimeout(autoSaveTimer);
+        hasPendingAutoSave = false;
+        if (saveToLocalStorage('md_editor_draft', getEditorValue())) {
+          saveToLocalStorage('md_editor_save_time', new Date().toLocaleString());
+          saveStatus.textContent = '已保存';
+        } else {
+          saveStatus.textContent = '保存失败';
+        }
+      }
+
       // 自动保存功能
       function scheduleAutoSave() {
+        hasPendingAutoSave = true;
         saveStatus.textContent = '保存中...';
 
         clearTimeout(autoSaveTimer);
         autoSaveTimer = setTimeout(() => {
-          if (saveToLocalStorage('md_editor_draft', getEditorValue())) {
-            saveToLocalStorage('md_editor_save_time', new Date().toLocaleString());
-            saveStatus.textContent = '已保存';
-          } else {
-            saveStatus.textContent = '保存失败';
-          }
+          flushAutoSave();
         }, CONFIG.AUTO_SAVE_DELAY_MS);
       }
 
@@ -959,6 +1010,11 @@ else:
           let html = converter.makeHtml(markdownText);
           html = processInfoCardPlaceholders(html, converter);
           html = processReferences(html);
+          // 将 Showdown 生成的任务列表复选框转换为纯文本符号，兼容 DOMPurify 禁止 <input> 与微信公众号粘贴
+          html = html.replace(
+            /(<li\b[^>]*class="task-list-item"[^>]*>)\s*<input\b[^>]*\btype="checkbox"[^>]*\bdisabled\b[^>]*>/gi,
+            (match, liOpen) => `${liOpen}<span style="display:inline-block;margin:0 0.35em 0 -1.4em;">${/\bchecked\b/i.test(match) ? '☑' : '☐'}</span>`
+          );
 
           const renderedSafely = renderSafeHtml(html, preview, window.DOMPurify);
           if (renderedSafely) {
@@ -1011,7 +1067,7 @@ else:
 
       // 仅加载一次初始内容并渲染一次，避免启动期重复渲染
       const savedDraft = loadFromLocalStorage('md_editor_draft');
-      if (savedDraft && savedDraft.trim()) {
+      if (savedDraft !== null) {
         setEditorValueSilent(savedDraft);
         const saveTime = loadFromLocalStorage('md_editor_save_time');
         if (saveTime) {
@@ -1027,10 +1083,18 @@ else:
       // 绑定编辑器变化与滚动事件
       codeMirrorEditor.on('change', () => {
         if (suppressChange) return;
+        hasPendingAutoSave = true;
         updateLineNumbers();
         scheduleRender();
       });
       codeMirrorEditor.on('scroll', syncLineNumbersScroll);
+
+      window.addEventListener('pagehide', flushAutoSave);
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          flushAutoSave();
+        }
+      });
 
       // 复制按钮：离屏挂载 -> 计算并内联样式 -> Clipboard API（降级 execCommand）-> finally 清理
       function setCopyButtonState(copied) {
@@ -1176,7 +1240,7 @@ else:
       }
 
       codeMirrorEditor.on('scroll', () => {
-        if (isRendering) return;
+        if (isRendering || isPreviewScrolling) return;
         isEditorScrolling = true;
         syncScroll('editor', previewContent);
         clearTimeout(editorScrollTimer);
@@ -1187,7 +1251,7 @@ else:
 
       if (previewContent) {
         previewContent.addEventListener('scroll', () => {
-          if (isRendering) return;
+          if (isRendering || isEditorScrolling) return;
           isPreviewScrolling = true;
           const scrollInfo = previewContent.scrollTop;
           const scrollHeight = previewContent.scrollHeight - previewContent.clientHeight;
@@ -1269,17 +1333,8 @@ else:
         const cm = codeMirrorEditor;
         const pos = cm.getCursor();
         const line = cm.getLine(pos.line);
-        let marker = '- ';
-        if (type === 'ol') {
-          marker = '1. ';
-        } else if (type === 'task') {
-          marker = '- [ ] ';
-        }
-        if (/^\s*([-*+]|\d+\.|- \[ \])\s+/.test(line)) {
-          cm.replaceRange(marker + line.replace(/^\s*([-*+]|\d+\.|- \[ \])\s+/, ''), { line: pos.line, ch: 0 }, { line: pos.line, ch: line.length });
-        } else {
-          cm.replaceRange(marker + line, { line: pos.line, ch: 0 }, { line: pos.line, ch: line.length });
-        }
+        const nextLine = formatListLine(line, type);
+        cm.replaceRange(nextLine, { line: pos.line, ch: 0 }, { line: pos.line, ch: line.length });
         cm.focus();
       }
       function toolbarTable() {
@@ -1319,6 +1374,8 @@ else:
       // 恢复默认内容按钮
       function resetToDefault() {
         if (!confirm('确认恢复默认内容？草稿将被覆盖。')) return;
+        clearTimeout(autoSaveTimer);
+        hasPendingAutoSave = false;
         setEditorValueSilent(DEFAULT_MD_CONTENT);
         removeFromLocalStorage('md_editor_draft');
         removeFromLocalStorage('md_editor_save_time');
@@ -1348,6 +1405,8 @@ else:
       processInfoCardPlaceholders,
       processSlideshow,
       renderSafeHtml,
+      formatListLine,
+      getListContinuation,
       highlightCodeBlocks,
       waitForLibraries,
       inlineStyles
